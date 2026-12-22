@@ -644,6 +644,9 @@ impl<'a> Explorer<'a> {
         if let Some(t) = self.split_multiway(task, site, dest, queue) {
             return t;
         }
+        if let Some(t) = self.split_flag_product(task, site, dest, queue) {
+            return t;
+        }
 
         let leaves = expr::leaves(&task.emu.arena, dest);
         // Distinguish "we failed to fold" from "this genuinely depends on a function argument". An indirect dispatch whose index mixes in an `InitReg` (e.g.
@@ -813,6 +816,102 @@ impl<'a> Explorer<'a> {
         }
         None
     }
+
+    /// Resolve a dispatch that is invariant to undefined flags.
+    ///
+    /// TVM's MBA dispatch arithmetic carries don't-care flag terms (AF left
+    /// undefined by a logical op, unknown entry flags). The folder cannot
+    /// simplify them symbolically, and `split_two_way` pins only one candidate at
+    /// a time, so a dispatch mixing several flag bits never folds. Pinning EVERY
+    /// provably-one-bit subexpression and constant-folding evaluates the dispatch
+    /// exactly; if every combination yields the same executable target, the
+    /// dispatch provably always goes there.
+    ///
+    /// Sound: each pinned node's domain is {0,1} by known-zero analysis, so the
+    /// product is exhaustive. A combination that fails to fold (another symbolic
+    /// leaf remains) or yields a different target rejects the whole attempt rather
+    /// than guessing. The continuation keeps the evaluator UNPINNED, so a later
+    /// dispatch that genuinely depends on these flags still forks.
+    fn split_flag_product(
+        &self,
+        task: &mut Task<'a>,
+        site: u64,
+        dest: Ref,
+        queue: &mut Vec<Task<'a>>,
+    ) -> Option<Terminator> {
+        const MAX_BITS: usize = 8;
+        let bits = one_bit_nodes(&task.emu.arena, dest);
+        if self.verbose {
+            eprintln!("     flag-product at {site:#x}: {} one-bit node(s)", bits.len());
+        }
+        if bits.is_empty() || bits.len() > MAX_BITS {
+            return None;
+        }
+        let mut common: Option<BlockId> = None;
+        for mask in 0..(1u64 << bits.len()) {
+            let mut fork = task.emu.clone();
+            for (i, &b) in bits.iter().enumerate() {
+                fork.pins.push((b, (mask >> i) & 1));
+            }
+            let folded = fork.substitute(dest);
+            let t = match fork.arena.as_const(folded) {
+                Some(t) => t,
+                None => {
+                    if self.verbose {
+                        let lv = expr::leaves(&fork.arena, folded);
+                        let shown: Vec<String> = lv
+                            .iter()
+                            .take(6)
+                            .map(|l| render(&fork.arena, *l, 8))
+                            .collect();
+                        eprintln!(
+                            "     flag-product: mask {mask} left {} symbolic leaf(s): {}",
+                            lv.len(),
+                            shown.join(" | ")
+                        );
+                    }
+                    return None;
+                }
+            };
+            if !self.pe.is_executable(t) {
+                if self.verbose {
+                    eprintln!("     flag-product: mask {mask} -> non-exec {t:#x}");
+                }
+                return None;
+            }
+            let id = BlockId {
+                handler: t,
+                vip: fork.current_vip(),
+            };
+            match common {
+                None => common = Some(id),
+                Some(c) if c == id => {}
+                Some(c) => {
+                    if self.verbose {
+                        eprintln!("     flag-product: mask {mask} differs {c} vs {id}");
+                    }
+                    return None;
+                }
+            }
+        }
+        let id = common?;
+        if self.verbose {
+            eprintln!(
+                "     flag-invariant at {site:#x}: {} bit(s) -> {id}",
+                bits.len()
+            );
+        }
+        let mut ancestors = task.ancestors.clone();
+        ancestors.push(task.id);
+        queue.push(Task {
+            emu: task.emu.clone(),
+            resume: id.handler,
+            id,
+            from: Some(task.id),
+            ancestors,
+        });
+        Some(Terminator::Jump(id))
+    }
 }
 
 /// Move an event's expressions into `dst`.
@@ -972,6 +1071,41 @@ fn narrow_indices(a: &Arena, dest: Ref) -> Vec<(Ref, u64)> {
     // Narrowest range first: fewer forks, and a narrow index is more likely to
     // be the actual selector rather than an incidental subexpression.
     out.sort_by_key(|(_, span)| *span);
+    out
+}
+
+/// Distinct subexpressions of `dest` whose provable value range is exactly {0,1}.
+/// Enumerating their full product is sound: known-zero bits prove no other value
+/// is reachable. Used by `split_flag_product` to evaluate flag-invariant MBA
+/// dispatches concretely.
+fn one_bit_nodes(a: &Arena, dest: Ref) -> Vec<Ref> {
+    let mut probe = a.clone();
+    let mut out: Vec<Ref> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![dest];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if !a.is_const(cur) && probe.known_zero(cur) | 1 == u64::MAX {
+            out.push(cur);
+        }
+        match *a.op(cur) {
+            Op::Bin(_, x, y) => {
+                stack.push(x);
+                stack.push(y);
+            }
+            Op::Un(_, x) | Op::Zext(x) | Op::Sext(x) | Op::Trunc(x) | Op::Load(x, _) => {
+                stack.push(x)
+            }
+            Op::Select(c, x, y) => {
+                stack.push(c);
+                stack.push(x);
+                stack.push(y);
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -1673,5 +1807,103 @@ mod candidate_tests {
             }),
             "candidates contain no provably one-bit value"
         );
+    }
+
+    fn product_pe() -> crate::binary::pe::PeFile {
+        use crate::binary::pe::Section;
+        let mut data = vec![0u8; 0x1200];
+        data[0x200] = 0xc3;
+        crate::binary::pe::PeFile {
+            data,
+            image_base: 0x14000_0000,
+            entry_point_rva: 0x1000,
+            size_of_image: 0x2000,
+            sections: vec![Section {
+                name: ".text".into(),
+                virtual_address: 0x1000,
+                virtual_size: 0x1000,
+                raw_address: 0x200,
+                raw_size: 0x1000,
+                characteristics: 0x2000_0000,
+            }],
+            opt_header_offset: 0,
+            section_table_offset: 0,
+            file_alignment: 0x200,
+            section_alignment: 0x1000,
+            size_of_headers: 0x200,
+            loader_bound: Vec::new(),
+        }
+    }
+
+    /// A dispatch mixing two undefined flag bits in a cancelling MBA expression
+    /// (`base + ((a+b+C) - a - b)`) is invariant, but pinning one bit at a time
+    /// (split_two_way) never folds it. The full product must resolve it to a Jump.
+    #[test]
+    fn flag_product_resolves_multi_bit_invariant_dispatch() {
+        let pe = product_pe();
+        let ex = Explorer::new(&pe, 0x7fff_ffff_0000);
+        let mut emu = Emulator::new(&pe, 0x7fff_ffff_0000);
+        let af = emu.arena.undef("af_undef", Width::W8);
+        let cf = emu.arena.undef("cf_undef", Width::W8);
+        let one8 = emu.arena.constant(1, Width::W8);
+        let a8 = emu.arena.bin(BinOp::And, af, one8);
+        let a = emu.arena.zext(a8, Width::W64);
+        let b8 = emu.arena.bin(BinOp::And, cf, one8);
+        let b = emu.arena.zext(b8, Width::W64);
+        let c = emu.arena.constant(0x100, Width::W64);
+        let s = emu.arena.bin(BinOp::Add, a, b);
+        let s = emu.arena.bin(BinOp::Add, s, c);
+        let s = emu.arena.bin(BinOp::Sub, s, a);
+        let s = emu.arena.bin(BinOp::Sub, s, b);
+        let base = emu.arena.constant(0x14000_1000, Width::W64);
+        let dest = emu.arena.bin(BinOp::Add, base, s);
+        let mut task = Task {
+            emu,
+            resume: 0x14000_1000,
+            id: BlockId { handler: 0x14000_1000, vip: None },
+            from: None,
+            ancestors: Vec::new(),
+        };
+        let mut queue = Vec::new();
+        let t = ex.split_flag_product(&mut task, 0x14000_1000, dest, &mut queue);
+        match t {
+            Some(Terminator::Jump(id)) => assert_eq!(id.handler, 0x14000_1100),
+            other => panic!("expected invariant Jump, got {:?}", other.map(|t| terminator_kind(&t))),
+        }
+        assert_eq!(queue.len(), 1, "one unpinned continuation");
+    }
+
+    /// Soundness guards: a dispatch that genuinely depends on a guest argument,
+    /// or one whose target really differs across flag values, must NOT be forced
+    /// to a Jump.
+    #[test]
+    fn flag_product_refuses_argument_dependent_and_conditional() {
+        let pe = product_pe();
+        let ex = Explorer::new(&pe, 0x7fff_ffff_0000);
+        let base = 0x14000_1000u64;
+
+        // (1) depends on a guest register: no one-bit nodes, must refuse.
+        let mut emu = Emulator::new(&pe, 0x7fff_ffff_0000);
+        let arg = emu.arena.init_reg(Reg::Rcx);
+        let b = emu.arena.constant(base, Width::W64);
+        let dest = emu.arena.bin(BinOp::Add, b, arg);
+        let mut task = Task { emu, resume: base, id: BlockId { handler: base, vip: None }, from: None, ancestors: Vec::new() };
+        let mut q = Vec::new();
+        assert!(ex.split_flag_product(&mut task, base, dest, &mut q).is_none());
+
+        // (2) target genuinely differs across a flag value: must refuse (not invariant).
+        let mut emu = Emulator::new(&pe, 0x7fff_ffff_0000);
+        let af = emu.arena.undef("af_undef", Width::W8);
+        let one8 = emu.arena.constant(1, Width::W8);
+        let a8 = emu.arena.bin(BinOp::And, af, one8);
+        let a = emu.arena.zext(a8, Width::W64);
+        let cx = emu.arena.constant(0x100, Width::W64);
+        let cy = emu.arena.constant(0x200, Width::W64);
+        let sel = emu.arena.select(a, cx, cy);
+        let b = emu.arena.constant(base, Width::W64);
+        let dest = emu.arena.bin(BinOp::Add, b, sel);
+        let mut task = Task { emu, resume: base, id: BlockId { handler: base, vip: None }, from: None, ancestors: Vec::new() };
+        let mut q = Vec::new();
+        assert!(ex.split_flag_product(&mut task, base, dest, &mut q).is_none());
     }
 }
