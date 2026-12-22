@@ -87,12 +87,18 @@ src/vm/       VM entry discovery, state, and CFG exploration
 src/ir/       symbolic expressions, hashing, lifting, scheduling, and allocation
 src/codegen/  x86 emission, control flow, operands, frame layout, and unwind data
 src/cli/      inspection, recovery, formatting, and writeback commands
+tools/        Unicorn concrete oracle + batch census for the runtime-gated remainder
 ```
 
 ## Limitations
 
 - Codegen quality is far from perfect and the output binaries are meant for analysis only.
 - Unsupported or unresolved VM behavior can leave a function incomplete.
+- Dispatches that read **runtime guest state** (guest stack locals, argument-initialized
+  slots, out-of-image buffers) cannot be recovered soundly by static evaluation. See
+  [DYNAMIC.md](DYNAMIC.md) for the proven boundary, the sound flag-product split, and
+  the Unicorn oracle that traces the remainder concretely.
+- `int 29h` (__fastfail) is treated as a noreturn trap; see [FASTFAIL.md](FASTFAIL.md).
 
 ## Credits
 
