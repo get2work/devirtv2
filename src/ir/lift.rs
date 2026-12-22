@@ -2046,6 +2046,14 @@ impl<'a> Emulator<'a> {
                 Step::Stopped(Stop::Return { site: ip, dest })
             }
 
+            // int 29h is __fastfail (MSVC /GS cookie, CFG, range-check failure): a
+            // noreturn trap, not an unknown transfer. Box it so the recovered code
+            // ends with the trap itself, then stop the block with no successor.
+            M::Int if inst.immediate8() == 0x29 => {
+                let _ = self.box_instruction(&inst, ip, next);
+                Step::Stopped(Stop::NoReturn { site: ip })
+            }
+
             other => {
                 // SSE data movement, modelled rather than boxed.
                 if self.try_sse_move(&inst, other, ip) {
